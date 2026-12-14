@@ -208,8 +208,12 @@ def _make_session_fernet(application_config, sessions_config):
     if isinstance(secret_key, str):
         secret_key = secret_key.encode("utf-8")
     #
+    # Prefix in info: services sharing a SECRET_KEY still get separate keys
+    session_prefix = sessions_config.get("prefix", None) or ""
+    info = b"pylon:session-encryption:" + session_prefix.encode("utf-8")
+    #
     derived_key = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=b"pylon:session-encryption",
+        algorithm=hashes.SHA256(), length=32, salt=None, info=info,
     ).derive(secret_key)
     #
     return Fernet(base64.urlsafe_b64encode(derived_key))
