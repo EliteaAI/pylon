@@ -20,8 +20,12 @@
     Session tools
 """
 
-import pickle
+import base64
 
+import msgspec  # pylint: disable=E0401
+from cryptography.fernet import Fernet, InvalidToken  # pylint: disable=E0401
+from cryptography.hazmat.primitives import hashes  # pylint: disable=E0401
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # pylint: disable=E0401
 from flask_session.base import ServerSideSession, ServerSideSessionInterface, Serializer  # pylint: disable=E0401
 
 from pylon.core.tools import log
@@ -130,10 +134,12 @@ def make_session_interface(context):
             target.kwargs["key_prefix"] = session_prefix
         #
         log.info("Using memory for session storage")
+    #
+    fernet = _make_session_fernet(application_config, sessions_config)
     # Result
     def _result(app):
         result = target.cls(app, **target.kwargs)
-        result.serializer = PickleSerializer(app)
+        result.serializer = EncryptedMsgpackSerializer(app, fernet)
         return result
     #
     return _result
@@ -188,24 +194,61 @@ def _patched_save_session(original_save_session):
     return _save_session
 
 
-class PickleSerializer(Serializer):
-    """ Pickle serializer """
+def _make_session_fernet(application_config, sessions_config):
+    """ Session encryption: explicit key, else derived from SECRET_KEY, else none """
+    encryption_key = sessions_config.get("encryption_key", None)
+    if encryption_key:
+        return Fernet(encryption_key)
+    #
+    secret_key = application_config.get("SECRET_KEY", None)
+    if not secret_key:
+        log.warning("No SECRET_KEY or sessions.encryption_key: session data is not encrypted")
+        return None
+    #
+    if isinstance(secret_key, str):
+        secret_key = secret_key.encode("utf-8")
+    #
+    derived_key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=b"pylon:session-encryption",
+    ).derive(secret_key)
+    #
+    return Fernet(base64.urlsafe_b64encode(derived_key))
 
-    def __init__(self, app):
+
+class EncryptedMsgpackSerializer(Serializer):
+    """ Msgpack serializer with optional Fernet encryption, never falls back to pickle """
+
+    def __init__(self, app, fernet=None):
         self.app = app
+        self.fernet = fernet
 
     def encode(self, session):
         """ Serialize """
         try:
-            return pickle.dumps(dict(session), protocol=pickle.HIGHEST_PROTOCOL)
+            data = msgspec.msgpack.encode(dict(session))
         except Exception as e:
             self.app.logger.error(f"Failed to serialize session data: {e}")
             raise
+        #
+        if self.fernet is not None:
+            data = self.fernet.encrypt(data)
+        #
+        return data
 
     def decode(self, serialized_data):
-        """ Deserialize """
+        """ Deserialize, None (new session) on any failure """
         try:
-            return pickle.loads(serialized_data)
-        except Exception as e:
-            self.app.logger.error(f"Failed to deserialize session data: {e}")
-            raise
+            data = serialized_data
+            if self.fernet is not None:
+                data = self.fernet.decrypt(data)
+            #
+            result = msgspec.msgpack.decode(data)
+        except (InvalidToken, msgspec.DecodeError, TypeError, ValueError):
+            log.warning("Discarding unreadable session data")
+            return None
+        #
+        if not isinstance(result, dict):
+            log.warning("Discarding session data that is not a dict")
+            return None
+        #
+        return result
