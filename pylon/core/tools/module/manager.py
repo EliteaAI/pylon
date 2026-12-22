@@ -55,6 +55,10 @@ from .descriptor import ModuleDescriptor
 from .overrides import PYLON_MODULE_REQUIREMENTS_OVERRIDES
 
 
+# Bump to make every plugin re-check its installed requirements once on next start
+REQUIREMENTS_CACHE_VERSION = "2"
+
+
 class ModuleManager:  # pylint: disable=R0902
     """ Manages modules """
 
@@ -345,6 +349,7 @@ class ModuleManager:  # pylint: disable=R0902
             module_site_paths = []
             module_constraint_paths = []
             #
+            cache_hash_chunks.append(REQUIREMENTS_CACHE_VERSION)
             cache_hash_chunks.append(self.pylon_requirements_hash)
         else:
             cache_hash_chunks, module_site_paths, module_constraint_paths = prepared_items
@@ -651,6 +656,14 @@ class ModuleManager:  # pylint: disable=R0902
         """ Get site path for specific site base """
         return site.getsitepackages([base])[0]
 
+    @classmethod
+    def get_pip_search_path(cls, target_site_base, additional_site_paths=None):
+        """ Get PYTHONPATH for pip: own site first, then the latest activated ones """
+        # Must match activate_path() order, otherwise pip checks a copy that is not imported
+        return os.pathsep.join(
+            [cls.get_user_site_path(target_site_base), *reversed(additional_site_paths or [])]
+        )
+
     def _apply_requirements_overrides(self, module_name, requirements):
         """ Apply requirements overrides for backward compatibility """
         result = requirements.encode()
@@ -707,8 +720,7 @@ class ModuleManager:  # pylint: disable=R0902
         environ = os.environ.copy()
         environ["PYTHONUSERBASE"] = target_site_base
         #
-        if additional_site_paths is not None:
-            environ["PYTHONPATH"] = os.pathsep.join(additional_site_paths)
+        environ["PYTHONPATH"] = self.get_pip_search_path(target_site_base, additional_site_paths)
         #
         target_module = "pip"
         target_args = []
@@ -803,8 +815,7 @@ class ModuleManager:  # pylint: disable=R0902
         environ = os.environ.copy()
         environ["PYTHONUSERBASE"] = target_site_base
         #
-        if additional_site_paths is not None:
-            environ["PYTHONPATH"] = os.pathsep.join(additional_site_paths)
+        environ["PYTHONPATH"] = self.get_pip_search_path(target_site_base, additional_site_paths)
         #
         target_args = []
         if self.resolve_settings("requirements.install_via_prefix", False):
